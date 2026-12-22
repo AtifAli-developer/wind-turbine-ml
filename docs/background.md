@@ -4,7 +4,9 @@
 A wind turbine converts the kinetic energy of wind into electrical energy. Wind causes the turbine blades to rotate, which turns a rotor connected to a generator. The generator converts this mechanical energy into electrical power. The amount of electricity generated depends on wind speed, blade rotation, and turbine efficiency. 
 ## 2. Power in the wind and the Betz limit
 The Power in the wind depends on density of wind ($\rho$) in $\text{kg/m}^3$, Rotor swept area (A) in $\text{m}^2$ and speed of wind (v) in $m/s$.  
+
 $$P_{\text{wind}} = \frac{1}{2} \rho A v^3$$
+
 However, a turbine cannot extract all the available wind energy. According to the Betz limit, the maximum theoretical efficiency of a wind turbine is approximately 59.3%.
 ## 3. The power curve and turbine control
 The power curve shows how a wind turbine's electrical power output changes with wind speed. The turbine controller aims to maximize energy production while protecting the machine from strong winds.
