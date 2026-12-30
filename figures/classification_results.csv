@@ -1,0 +1,5 @@
+model,accuracy,precision,recall,f1
+Always normal,0.991,0.0,0.0,0.0
+Logistic regression,0.965,0.197,0.98,0.328
+Random Forest,0.995,0.646,0.83,0.727
+Random Forest (threshold 0.48),0.995,0.643,0.834,0.726
