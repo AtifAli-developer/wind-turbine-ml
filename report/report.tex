@@ -1,0 +1,554 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{siunitx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\graphicspath{{../figures/}{figures/}}
+\captionsetup{font=small,labelfont=bf}
+\sisetup{group-separator={,},group-minimum-digits=4}
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+
+\title{\textbf{Performance Analysis and Machine Learning on Wind Turbine SCADA Data}\\[0.4em]
+\large Power prediction, stop detection, anomaly detection and lost-energy estimation\\ for the Kelmarsh wind farm, 2019--2020}
+\author{Atif Ali\\ \small M.Sc.\ Physics, Technische Universität Darmstadt\\
+\small \url{https://github.com/AtifAli-developer/wind-turbine-ml}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This report analyses two years (2019--2020) of 10-minute SCADA data from six \SI{2.05}{MW} wind turbines at the Kelmarsh wind farm
+in the United Kingdom, in total \num{631584} records and \num{116841} status events. After cleaning, 97.1\,\% of the records describe
+normal operation. A tuned XGBoost model predicts turbine power from weather inputs alone with a root-mean-square error of
+\SI{54.8}{kW} (2.7\,\% of rated power, $R^2 = 0.993$), 11\,\% better than the classical binned power curve. Comparing each turbine
+with this model reveals that turbine~4 produced about 2\,\% less than expected in all 24 months, roughly \SI{75}{MWh} per year,
+although its availability was 99.5\,\%. A Random Forest detects stops without using power as an input (F1 = 0.73), and its error
+analysis shows that the event log is an incomplete label. In total, \SI{954}{MWh} were lost to stops (0.7\,\% in 2019, 2.0\,\% in 2020),
+within about 10\,\% of the operator's own figures. The most expensive single stop, a six-day pitch-battery fault costing
+\SI{204}{MWh}, was logged as \emph{Technical Standby} and was found only from the measured data.
+\end{abstract}
+
+\setcounter{tocdepth}{1}
+\tableofcontents
+\vspace{1em}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+
+Modern wind turbines record dozens of signals every second and store them as 10-minute statistics in their
+\emph{Supervisory Control and Data Acquisition} (SCADA) system. Operators use these data to answer three practical questions:
+\emph{Which turbine performs worse than it should? When and why does it stop? How much energy, and therefore money, is lost?}
+Research institutes such as Fraunhofer IWES develop data-driven methods for exactly these questions, for example underperformance
+detection and normal behaviour models of drive-train temperatures.
+
+This project applies a complete data-analysis workflow to a public SCADA dataset:
+\begin{enumerate}
+  \item loading and storing the raw data, including SQL queries (Section~\ref{sec:data});
+  \item cleaning, flagging of stops and air-density normalisation (Section~\ref{sec:data});
+  \item physics-based exploration and statistical tests (Section~\ref{sec:eda});
+  \item supervised regression of turbine power (Section~\ref{sec:regression});
+  \item supervised classification of turbine stops (Section~\ref{sec:classification});
+  \item unsupervised learning and anomaly detection (Section~\ref{sec:anomaly});
+  \item estimation of lost energy (Section~\ref{sec:lost}).
+\end{enumerate}
+All code is available in the linked GitHub repository and is organised as eight Jupyter notebooks, reusable Python modules and unit tests.
+
+%=====================================================================
+\section{Physical background}\label{sec:background}
+%=====================================================================
+
+The kinetic power carried by wind of speed $v$ through the rotor area $A = \pi D^2/4$ is
+\begin{equation}
+  P_\text{wind} = \tfrac{1}{2}\,\rho\,A\,v^3 ,
+\end{equation}
+where $\rho$ is the air density. A turbine can extract only the fraction $C_p$ (power coefficient) of this power,
+\begin{equation}
+  P_\text{turbine} = C_p\,\tfrac{1}{2}\,\rho\,A\,v^3 , \qquad C_p \le \tfrac{16}{27} \approx 0.593 ,
+\end{equation}
+where the upper bound is the Betz limit~\cite{betz}. Because of the cubic dependence, a 10\,\% error in wind speed causes about a 33\,\%
+error in power.
+
+The control system divides operation into regions: below the \emph{cut-in} speed (about \SI{3}{m/s}) the turbine idles; in
+\emph{partial load} it maximises $C_p$ with blade pitch near \ang{0}; above \emph{rated} wind speed it limits power to
+\SI{2050}{kW} by pitching the blades; at very high wind it shuts down. The resulting S-shaped relation between wind speed and power
+is the \emph{power curve}.
+
+Since power is proportional to $\rho$, wind speeds are normalised to the standard density $\rho_0 = \SI{1.225}{kg/m^3}$ following
+IEC~61400-12-1~\cite{iec}:
+\begin{equation}
+  v_\text{norm} = v \left(\frac{\rho}{\rho_0}\right)^{1/3}, \qquad \rho = \frac{p}{R\,T},
+\end{equation}
+with site pressure $p$, specific gas constant of dry air $R = \SI{287.05}{J/(kg\,K)}$ and absolute temperature $T$.
+
+%=====================================================================
+\section{Data and cleaning}\label{sec:data}
+%=====================================================================
+
+\subsection{Dataset}
+
+The Kelmarsh wind farm dataset~\cite{kelmarsh} is published by Cubico under the CC-BY-4.0 licence. Table~\ref{tab:data} summarises
+the part used here. Each record contains the mean, minimum, maximum and standard deviation of each signal over 10 minutes. The
+analysis uses wind speed, wind direction, nacelle position, active power, rotor speed, blade pitch angle, nacelle ambient temperature,
+gearbox oil temperature and generator bearing temperature, as well as the operator's reference values for density-adjusted wind
+speed, expected power and lost production.
+
+\begin{table}[htbp]
+\centering
+\caption{Dataset used in this study.}\label{tab:data}
+\begin{tabular}{ll}
+\toprule
+Property & Value \\
+\midrule
+Turbines & 6 $\times$ Senvion MM92, \SI{2050}{kW}, rotor diameter \SI{92}{m} \\
+Hub height & \SI{78.5}{m} (turbines 1, 2, 4, 5); \SI{68.5}{m} (turbines 3, 6) \\
+Site elevation & \SIrange{135}{157}{m} above sea level \\
+Period & 1 January 2019 -- 31 December 2020 \\
+Resolution & 10 minutes \\
+Records & \num{631584} SCADA records, \num{116841} status events \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The CSV files were loaded with pandas, stored as Parquet files and queried with SQL (DuckDB). The six turbines produced
+\SI{67225}{MWh} in two years, a capacity factor of 31.2\,\%. No timestamps were missing.
+
+\subsection{Cleaning and flagging}
+
+Records were never deleted but \emph{flagged}, so that normal records can train models while stopped records remain available for
+the lost-energy calculation. The cleaning steps were:
+\begin{itemize}
+  \item \textbf{Missing values:} 0.51\,\% of records have no power value; turbine~1 lacks pitch and temperature in 3.0\,\% of records.
+  \item \textbf{Impossible values and frozen sensors:} none found.
+  \item \textbf{Stops from the event log:} a record is flagged when it overlaps an event of the categories \emph{Forced outage},
+        \emph{Scheduled maintenance}, \emph{Out of electrical specification} or \emph{Requested shutdown}. 86\,\% of all events have
+        no end time and were excluded from this overlap check.
+  \item \textbf{Rule-based stops:} near-zero power at wind speeds above cut-in, which catches stops missing from the event log.
+  \item \textbf{Air density:} computed from the nacelle temperature and an assumed site pressure of \SI{99500}{Pa}; mean
+        \SI{1.218}{kg/m^3} (range \SIrange{1.116}{1.280}{kg/m^3}). The resulting normalised wind speed agrees with the operator's
+        value with a correlation of 1.00 and a mean difference of \SI{0.017}{m/s}.
+  \item \textbf{Outliers:} records far below the binned power curve without a stop flag (1.0\,\%).
+\end{itemize}
+Table~\ref{tab:status} shows the final status distribution, and Figure~\ref{fig:cleaning} the effect on the power curve.
+
+\begin{table}[htbp]
+\centering
+\caption{Final status of all \num{631584} records.}\label{tab:status}
+\begin{tabular}{lrl}
+\toprule
+Status & Share & Meaning \\
+\midrule
+normal & 97.11\,\% & used to train the power models \\
+stopped & 1.15\,\% & event-log stop or rule-based stop \\
+outlier & 1.00\,\% & far below the power curve \\
+missing & 0.51\,\% & no power value \\
+standby & 0.23\,\% & technical standby \\
+limited & 0.01\,\% & power limited at high wind \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\textwidth]{power_curve_cleaning.png}
+\caption{Cleaning separates the dense normal power curve from stops, standby and outliers (turbine 1).}
+\label{fig:cleaning}
+\end{figure}
+
+%=====================================================================
+\section{Exploration and statistics}\label{sec:eda}
+%=====================================================================
+
+\subsection{Wind resource}
+
+The wind speed distribution is well described by a Weibull distribution with shape $k = 2.33$ and scale $c = \SI{7.06}{m/s}$
+(Figure~\ref{fig:wind}a); the per-turbine fits range from $k = 2.28$ to $2.39$. The data have a slightly heavier tail above
+\SI{12}{m/s} than the fit. The prevailing wind comes from the south-west, with a secondary peak from the north-east
+(Figure~\ref{fig:wind}b). February is the windiest month (mean \SI{8.2}{m/s}) and May the calmest; the daily maximum occurs around midday.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.56\textwidth}
+  \includegraphics[width=\textwidth]{weibull_fit.png}
+  \caption{Weibull fit, all turbines.}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.40\textwidth}
+  \includegraphics[width=\textwidth]{wind_rose_t1.png}
+  \caption{Wind rose, turbine 1.}
+\end{subfigure}
+\caption{The wind follows a Weibull distribution ($k = 2.33$, $c = \SI{7.06}{m/s}$) and comes mainly from the south-west.}
+\label{fig:wind}
+\end{figure}
+
+\subsection{Power curves and power coefficient}
+
+The binned power curves of all six turbines are almost identical and reach 98\,\% of rated power in the \SI{11.75}{m/s} bin
+(Figure~\ref{fig:pc}a). This is earlier than the nominal rated speed because the nacelle anemometer measures behind the rotor, where the
+wind is slowed down. The maximum power coefficient is 0.50--0.52 at \SIrange{7.25}{7.75}{m/s}, below the Betz limit
+(Figure~\ref{fig:pc}b). Power and wind speed have a Spearman correlation of 0.993 but a Pearson correlation of only 0.952,
+which reflects the strongly non-linear relation.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.48\textwidth}
+  \includegraphics[width=\textwidth]{power_curves_all_turbines.png}
+  \caption{Binned power curves.}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.48\textwidth}
+  \includegraphics[width=\textwidth]{cp_curves.png}
+  \caption{Power coefficient $C_p$.}
+\end{subfigure}
+\caption{All turbines share the same power curve; $C_p$ peaks at 0.50--0.52, below the Betz limit of 0.593.}
+\label{fig:pc}
+\end{figure}
+
+\subsection{Differences between turbines}
+
+Turbines 3 and 6 have a hub height \SI{10}{m} lower than the others. They receive about 6\,\% less wind and produce about 13\,\% less
+power. A paired Wilcoxon test on daily means shows that they received \SI{0.37}{m/s} less wind on 87.8\,\% of days
+($p = 2.9 \times 10^{-96}$). Their power curves are nevertheless normal: the lower energy is a site effect, not a turbine fault.
+Comparing each turbine with the farm-average power curve gives performance ratios between 0.972 and 1.018; turbine~4 is the lowest
+(0.972). A Mann--Whitney test confirms that mean power is much higher in winter than in summer
+(\SI{847}{kW} vs.\ \SI{349}{kW}, $p = 1.9 \times 10^{-62}$).
+
+%=====================================================================
+\section{Power prediction}\label{sec:regression}
+%=====================================================================
+
+\subsection{Method}
+
+The models predict active power from weather inputs only: normalised wind speed, turbulence intensity (standard deviation divided
+by mean wind speed), air density, wind direction and time of day (both encoded as sine and cosine). Power-related signals and the
+turbine number were excluded, so that the model describes a \emph{fleet-average} turbine. Only normal records were used, with a
+time-based split: 2019 for training and 2020 for testing. Hyperparameters were tuned with grid search and time-series
+cross-validation (TimeSeriesSplit), using scikit-learn~\cite{sklearn}.
+
+\subsection{Results}
+
+Table~\ref{tab:regression} compares the models. Linear and polynomial regression cannot follow the S-shaped curve, while Random
+Forest~\cite{breiman} and XGBoost~\cite{xgboost} reach an RMSE of 2.7\,\% of rated power (Figure~\ref{fig:models}a). The tuned
+XGBoost model (learning rate 0.05, maximum depth 4, 400 trees) has a cross-validated RMSE of \SI{54.5}{kW}, close to its test value,
+which indicates no overfitting. It beats the binned power curve by 11\,\% and the operator's reference curve by 31\,\%.
+
+\begin{table}[htbp]
+\centering
+\caption{Power prediction on the test year 2020 (trained on 2019).}\label{tab:regression}
+\begin{tabular}{lrrrr}
+\toprule
+Model & MAE (kW) & RMSE (kW) & RMSE (\% of rated) & $R^2$ \\
+\midrule
+XGBoost (tuned) & 38.2 & \textbf{54.8} & \textbf{2.7} & \textbf{0.993} \\
+Random Forest & 37.8 & 55.0 & 2.7 & 0.993 \\
+XGBoost (standard) & 38.7 & 55.4 & 2.7 & 0.993 \\
+Binned power curve & 42.8 & 61.5 & 3.0 & 0.992 \\
+Operator's reference curve & 53.4 & 79.1 & 3.9 & 0.986 \\
+Polynomial, degree 7 & 60.0 & 80.5 & 3.9 & 0.986 \\
+Polynomial, degree 3 & 72.6 & 110.0 & 5.4 & 0.973 \\
+Linear regression & 158.3 & 202.8 & 9.9 & 0.909 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.98\textwidth}
+  \includegraphics[width=\textwidth]{model_comparison_curves.png}
+  \caption{Predicted power curves (left) and prediction error per wind-speed bin (right).}
+\end{subfigure}\\[0.6em]
+\begin{subfigure}[b]{0.62\textwidth}
+  \includegraphics[width=\textwidth]{residuals_by_wind_speed.png}
+  \caption{Residual mean and spread of the tuned XGBoost model.}
+\end{subfigure}
+\caption{Tree-based models follow the power curve; the error is largest on its steep part at \SIrange{8}{10}{m/s}.}
+\label{fig:models}
+\end{figure}
+
+The residuals are unbiased (mean between \SI{-3}{kW} and \SI{+10}{kW} in every wind-speed bin) but \emph{heteroscedastic}: their
+standard deviation is about \SI{7}{kW} below cut-in, about \SI{100}{kW} on the steep part of the curve and about \SI{20}{kW} above
+rated (Figure~\ref{fig:models}b). Anomaly thresholds must therefore depend on wind speed. Permutation importance shows that the model
+relies almost entirely on normalised wind speed (\SI{888}{kW} increase in RMSE when shuffled), followed by turbulence intensity
+(\SI{13.6}{kW}) and air density (\SI{3.2}{kW}); direction and time of day contribute less than \SI{3}{kW} together.
+
+\subsection{Residual per turbine}
+
+Because the model describes a fleet-average turbine, the mean residual of each turbine shows its relative performance.
+At \SIrange{5}{9}{m/s} in 2020, turbine~4 produced 1.8\,\% less than expected (Table~\ref{tab:turbres}), confirming the result of
+Section~\ref{sec:eda} with an independent method.
+
+\begin{table}[htbp]
+\centering
+\caption{Mean residual per turbine (measured minus predicted), test year 2020, \SIrange{5}{9}{m/s}.}\label{tab:turbres}
+\begin{tabular}{lrrrrrr}
+\toprule
+Turbine & 1 & 2 & 3 & 4 & 5 & 6 \\
+\midrule
+Mean residual (kW) & $+2.7$ & $+10.5$ & $-4.3$ & $\mathbf{-12.3}$ & $+6.3$ & $-0.7$ \\
+Residual (\% of power) & $+0.4$ & $+1.5$ & $-0.6$ & $\mathbf{-1.8}$ & $+0.9$ & $-0.1$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Stop classification}\label{sec:classification}
+%=====================================================================
+
+\subsection{Method}
+
+The task is to decide for each record whether the turbine is stopped by an abnormal event. The label comes from the event log
+(5,551 abnormal records, 0.88\,\%); power is not an input. The features are wind speed, turbulence intensity, rotor speed, pitch angle
+and three temperatures. Training on 2019 (0.52\,\% abnormal) and testing on 2020 (0.87\,\% abnormal, \num{2707} records) creates
+a strong class imbalance. The decision threshold of the Random Forest was chosen on October--December 2019, never on the test year.
+
+\subsection{Results}
+
+A model that always predicts ``normal'' reaches 99.1\,\% accuracy but finds no stop (Table~\ref{tab:clf}), which shows why accuracy is
+misleading for rare events. Logistic regression with balanced class weights finds 98\,\% of the stops but produces \num{10824} false
+alarms. The Random Forest reduces false alarms by 89\,\% and reaches F1 = 0.73 and an average precision of 0.84
+(Figure~\ref{fig:clf}).
+
+\begin{table}[htbp]
+\centering
+\caption{Stop classification on the test year 2020.}\label{tab:clf}
+\begin{tabular}{lrrrr}
+\toprule
+Model & Accuracy & Precision & Recall & F1 \\
+\midrule
+Always ``normal'' & 0.991 & 0.000 & 0.000 & 0.000 \\
+Logistic regression & 0.965 & 0.197 & 0.980 & 0.328 \\
+Random Forest (threshold 0.5) & 0.995 & 0.646 & 0.830 & 0.727 \\
+Random Forest (threshold 0.48, from validation) & 0.995 & 0.643 & 0.834 & 0.726 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.46\textwidth}
+  \includegraphics[width=\textwidth]{precision_recall.png}
+  \caption{Precision--recall curves.}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.50\textwidth}
+  \includegraphics[width=\textwidth]{confusion_rf.png}
+  \caption{Confusion matrix, Random Forest (threshold 0.5).}
+\end{subfigure}
+\caption{The Random Forest detects stops far better than logistic regression (average precision 0.84 vs.\ 0.70).}
+\label{fig:clf}
+\end{figure}
+
+Pitch angle is by far the most important feature; without rotor speed and pitch the average precision drops to 0.46, still about
+50 times above random guessing. The validation F1 (0.93) is higher than the test F1 (0.73), because 2020 contains more and
+different stops than 2019.
+
+\subsection{Error analysis}
+
+The errors explain the score better than the score itself. The 449 missed stops occur at a median wind speed of \SI{2.9}{m/s}, below
+cut-in, where a stopped and an idling turbine look identical and almost no energy is lost. The \num{1253} ``false alarms'' have a
+median rotor speed of \SI{0}{rpm} and a pitch of \ang{90} at \SI{8}{m/s}: 85\,\% of them are rule-based stops and 11\,\% technical
+standby. Counting these as real stops, precision rises from 0.64 to about 0.95. The main weakness is therefore the incomplete
+event-log label, not the model.
+
+%=====================================================================
+\section{Unsupervised learning and anomaly detection}\label{sec:anomaly}
+%=====================================================================
+
+\subsection{Clustering}
+
+k-means clustering on scaled wind speed, power, rotor speed and pitch (60,000 random records) was evaluated for $k = 2$ to 8. Both the
+elbow method and the silhouette score (maximum 0.62) prefer $k = 3$. With $k = 4$, the algorithm finds standstill, low and high partial
+load, and rated power with active pitch control, without any labels (Figure~\ref{fig:unsup}a). All stopped records fall into the
+standstill cluster, but they are mixed with normal calm-wind idling (85\,\% of that cluster). Clustering therefore describes operating
+regions but cannot separate faults from normal standstill.
+
+\subsection{Isolation Forest}
+
+An Isolation Forest~\cite{iforest} marking the 2\,\% most unusual records finds 92\,\% of the stopped records, but only 3\,\% of the
+power-curve outliers, which lie close to the normal curve (Figure~\ref{fig:unsup}b). 38\,\% of its anomalies are normal operation, mainly
+rare very high wind speeds. Anomalies are candidates for an engineer to check, not diagnoses.
+
+\begin{figure}[htbp]
+\centering
+\begin{subfigure}[b]{0.48\textwidth}
+  \includegraphics[width=\textwidth]{kmeans_power_curve.png}
+  \caption{k-means clusters ($k = 4$).}
+\end{subfigure}\hfill
+\begin{subfigure}[b]{0.48\textwidth}
+  \includegraphics[width=\textwidth]{isolation_forest.png}
+  \caption{Isolation Forest anomalies (2\,\%).}
+\end{subfigure}
+\caption{Without labels, k-means finds the operating regions of the power curve and the Isolation Forest finds most stops.}
+\label{fig:unsup}
+\end{figure}
+
+\subsection{Underperformance}
+
+The residual of the power model was evaluated month by month for each turbine (Figure~\ref{fig:residual}). Turbine~4 is below the
+fleet model in all 24 months, between $-0.4\,\%$ and $-3.3\,\%$ ($-1.98\,\%$ in 2019, $-1.77\,\%$ in 2020). Such a permanent deficit points
+to a lasting cause, for example a control setting, a pitch or yaw offset, or an anemometer that reads too high. Turbine~2, the westmost
+turbine and the first to receive the prevailing wind, is always about 1.5\,\% above the model, consistent with wake effects. In some
+months all turbines move together, which reflects weather effects that the model does not include.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\textwidth]{monthly_residual.png}
+\caption{Turbine 4 produced less than the fleet model in all 24 months.}
+\label{fig:residual}
+\end{figure}
+
+\subsection{Normal behaviour model of the gearbox temperature}
+
+A Random Forest trained on normal 2019 records predicts the gearbox oil temperature from power, rotor speed, ambient temperature and
+turbine number (test RMSE \SI{3.42}{\degreeCelsius}). An alarm is raised when the daily mean residual exceeds the 2019 mean plus three
+standard deviations (from out-of-bag predictions) on three consecutive days. No alarm occurred in 2020 (Figure~\ref{fig:gearbox}).
+Deep negative dips occur on the same dates for all turbines and short positive spikes appear during the December 2020 icing period;
+both are farm-wide effects, not gearbox faults.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\textwidth]{gearbox_nbm.png}
+\caption{No gearbox shows a lasting temperature increase in 2020; deviations are short and affect all turbines at once.}
+\label{fig:gearbox}
+\end{figure}
+
+%=====================================================================
+\section{Lost energy}\label{sec:lost}
+%=====================================================================
+
+\subsection{Method}
+
+For every stopped, limited or standby record, and every record with an event-log stop, the lost energy is the difference between the
+power predicted by the XGBoost model and the measured power, limited to positive values and multiplied by $\tfrac{1}{6}$\,h. Records
+without a prediction (1.1\,\%, missing weather inputs) are not counted, so the losses are slightly underestimated. Underperformance
+is the summed residual during normal operation. Monetary values use an assumed price of \pounds 50/MWh.
+
+\subsection{Results}
+
+The farm lost \SI{210}{MWh} (0.7\,\%) in 2019 and \SI{744}{MWh} (2.0\,\%) in 2020 (Table~\ref{tab:lost}, Figure~\ref{fig:lost}).
+The total production of \SI{67247}{MWh} agrees with the SQL result of Section~\ref{sec:data}.
+
+\begin{table}[htbp]
+\centering
+\caption{Energy produced, lost to stops and lost through underperformance (relative to the fleet model) per turbine and year.}\label{tab:lost}
+\small
+\begin{tabular}{llrrrrr}
+\toprule
+Year & Turbine & Produced & Lost & Lost & Availability & Underperformance \\
+ & & (MWh) & (MWh) & (\%) & (\%) & (MWh) \\
+\midrule
+2019 & 1 & 5,288.0 & 51.6 & 1.0 & 99.1 & $+16.5$ \\
+     & 2 & 5,898.8 & 36.1 & 0.6 & 99.5 & $+67.1$ \\
+     & 3 & 4,970.2 & 25.2 & 0.5 & 99.4 & $-20.5$ \\
+     & 4 & 5,461.1 & 35.7 & 0.6 & 99.5 & $\mathbf{-79.2}$ \\
+     & 5 & 4,944.6 & 35.6 & 0.7 & 99.3 & $+26.9$ \\
+     & 6 & 4,319.0 & 25.6 & 0.6 & 99.1 & $-10.3$ \\
+\midrule
+2020 & 1 & 6,239.0 & 68.5 & 1.1 & 97.6 & $+26.8$ \\
+     & 2 & 6,849.1 & 89.1 & 1.3 & 97.5 & $+83.1$ \\
+     & 3 & 5,722.4 & \textbf{315.2} & \textbf{5.2} & 95.6 & $-18.6$ \\
+     & 4 & 6,288.3 & 162.7 & 2.5 & 97.1 & $\mathbf{-70.4}$ \\
+     & 5 & 5,996.8 & 62.2 & 1.0 & 98.3 & $+34.4$ \\
+     & 6 & 5,269.9 & 46.2 & 0.9 & 98.2 & $-18.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{lost_energy.png}
+\caption{Turbines 3 and 4 dominate the lost energy in 2020.}
+\label{fig:lost}
+\end{figure}
+
+\paragraph{Turbine 3, autumn 2020.} 77\,\% of turbine~3's losses in 2020 (\SI{242}{MWh}) occurred in October and November, caused by two
+stops (Table~\ref{tab:t3}). During the second stop the turbine lost up to \SI{44}{MWh} per day, about 90\,\% of its maximum daily output,
+because the stop coincided with stormy weather. This stop was classified as \emph{Technical Standby}: none of its 876 records carried an
+abnormal event-log label, while the rule-based stop check from Section~\ref{sec:data} marked 95\,\% of them as stopped. Without the
+rule-based check, the largest loss of the farm would have been missed.
+
+\begin{table}[htbp]
+\centering
+\caption{The two autumn stops of turbine 3 in 2020.}\label{tab:t3}
+\begin{tabularx}{\textwidth}{lrrXl}
+\toprule
+Period & Duration & Lost & Cause (event log) & IEC category \\
+\midrule
+24--26 Oct & \SI{51}{h} & \SI{36}{MWh} & Frequency converter error & Forced outage \\
+29 Oct -- 4 Nov & \SI{146}{h} & \SI{204}{MWh} & Battery test stop; charge-cycle errors of the pitch backup batteries on all three axes & Technical Standby \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Turbine 4.} Its underperformance (\SI{79}{MWh} in 2019, \SI{70}{MWh} in 2020) exceeded its 2019 loss from stops (\SI{36}{MWh}),
+although its availability was 99.5\,\%. Availability statistics alone would never reveal this loss.
+
+\paragraph{Comparison with the operator.} The operator's own lost-production values are \SI{231}{MWh} (2019) and \SI{848}{MWh} (2020).
+The values of this study are about 10\,\% lower (ratio 0.91 and 0.88; 0.73--1.02 per turbine) with the same ranking of turbines. Agreement
+is best for long stops (0.93--0.94 for turbines 3 and 4 in 2020). No curtailment was recorded in either year.
+
+%=====================================================================
+\section{Discussion}\label{sec:discussion}
+%=====================================================================
+
+\paragraph{What the data show.} Three findings would be invisible in a standard availability report: the permanent underperformance
+of turbine~4, the size of the losses caused by a single stop in stormy weather, and a major fault hidden behind a harmless event
+category. All three were found by comparing measured data with a physics-informed model of expected behaviour.
+
+\paragraph{Limitations.}
+\begin{itemize}
+  \item Wind speed is measured by the nacelle anemometer behind the rotor. A miscalibrated anemometer makes a healthy turbine look
+        weak, so turbine~4's deficit cannot be fully proven from SCADA data alone.
+  \item 10-minute averages hide short events and dynamic loads.
+  \item The event log is an incomplete label for faults; some real stops carry no abnormal category.
+  \item The fleet model is trained on all turbines, including turbine~4, which slightly reduces the measured deficits.
+  \item The site pressure and the electricity price are assumed values.
+  \item Only two years of data from one wind farm were analysed.
+\end{itemize}
+
+\paragraph{Next steps.} Quantify wake losses by wind direction using the turbine positions; compare turbine~4's wind speed with its
+neighbours to separate a sensor error from real underperformance; compare each turbine's gearbox residual with the fleet median of the
+same day to remove farm-wide effects; test the fault detection on a labelled benchmark such as CARE to Compare; and provide the results
+in a dashboard for operators.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+
+A complete workflow from raw SCADA files to operational conclusions was developed and applied to six turbines over two years. A
+weather-based XGBoost model predicts power with 2.7\,\% error and serves as the reference for underperformance detection and lost-energy
+estimation. The analysis quantified \SI{954}{MWh} of losses from stops, in close agreement with the operator's figures, identified a
+permanent 2\,\% deficit of turbine~4 and traced the largest loss of the farm to a pitch-battery fault that the event categories did not
+reveal. The main lesson is that measured data, combined with physical understanding, reveal losses that availability statistics and
+event logs hide.
+
+%=====================================================================
+\begin{thebibliography}{9}
+\bibitem{kelmarsh} Cubico Sustainable Investments, \emph{Kelmarsh wind farm data}, Zenodo,
+  \url{https://zenodo.org/records/16807551}, licence CC-BY-4.0. Cite as requested on the Zenodo page.
+\bibitem{betz} A.~Betz, ``Das Maximum der theoretisch möglichen Ausnützung des Windes durch Windmotoren'',
+  \emph{Zeitschrift für das gesamte Turbinenwesen}, 26, 307--309 (1920).
+\bibitem{iec} IEC 61400-12-1, \emph{Wind energy generation systems -- Part 12-1: Power performance measurements of electricity
+  producing wind turbines}, International Electrotechnical Commission.
+\bibitem{breiman} L.~Breiman, ``Random Forests'', \emph{Machine Learning}, 45, 5--32 (2001).
+\bibitem{xgboost} T.~Chen and C.~Guestrin, ``XGBoost: A Scalable Tree Boosting System'', \emph{Proceedings of the 22nd ACM SIGKDD
+  Conference on Knowledge Discovery and Data Mining}, 785--794 (2016).
+\bibitem{iforest} F.~T.~Liu, K.~M.~Ting and Z.-H.~Zhou, ``Isolation Forest'', \emph{Proceedings of the 8th IEEE International
+  Conference on Data Mining}, 413--422 (2008).
+\bibitem{sklearn} F.~Pedregosa et al., ``Scikit-learn: Machine Learning in Python'', \emph{Journal of Machine Learning Research}, 12,
+  2825--2830 (2011).
+\end{thebibliography}
+
+\end{document}
